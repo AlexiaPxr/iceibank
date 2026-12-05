@@ -614,3 +614,116 @@ Não causa problema de correção, porque o coordenador e o participante são do
 **4. Compare com o Sprint 2 (debita e depois publica no RabbitMQ). Que garantia o 2PC dá e a abordagem anterior não dava? Que custo o 2PC introduz (latência, disponibilidade)?**
 
 Na Sprint 2, a origem debitava na hora e publicava uma mensagem para o destino creditar depois. Não havia atomicidade: se a conta de destino não existia, a mensagem ia para a dead-letter queue e o débito continuava aplicado (o dinheiro sumia, que é exatamente o caso do `idDestino = 99`); se o RabbitMQ estava fora do ar na publicação, também ficava um débito sem crédito. A resposta 200 só significava "a mensagem foi publicada". O 2PC dá a garantia de tudo ou nada: ou o débito e o crédito são ambos aplicados (COMMIT), ou nenhum é (ABORT), e a decisão sobrevive a quedas porque é gravada em disco antes de ser comunicada. Com a reserva, ainda evita que duas transferências gastem o mesmo saldo. O cliente recebe um resultado definitivo (200 com COMMIT, 422 com ABORT e os motivos). O custo é de latência, porque são duas rodadas de mensagens (preparar e decidir) com gravações em disco com fsync em cada lado, em vez de uma única publicação; e de disponibilidade: o 2PC é bloqueante. Se o coordenador cai depois de os participantes votarem SIM, eles ficam em dúvida, com o valor reservado, até ele voltar. Se um participante está fora do ar, a votação dá timeout e a transferência é abortada, em vez de ficar na fila esperando como no RabbitMQ. A líder do Bully vira um ponto central por onde passam todas as transferências, e a vazão cai porque cada transação envolve locks e disco.
+
+## Parte D — Testes de falha
+
+**Método.** O invariante verificado em todos os cenários é: (1) a soma dos saldos nunca muda (dinheiro não é criado nem destruído) e (2) depois que tudo se acalma, nenhuma reserva fica presa (`reservado = 0`). Foram usadas duas contas de teste, a **30** (agência 0, origem) e a **31** (agência 1, destino), com saldos iniciais de 800 e 600 (soma **1400**). A cada cenário foram executadas, no PowerShell, funções auxiliares que consultam as duas contas (`Estado`, com soma dos saldos e total reservado), fazem a transferência pela rota pública (`Transferir`), tentam um saque (`Sacar`) e filtram os logs (`Logs`, linhas `FALHA INJETADA` e `2PC_`). As falhas são ativadas por `FALHA_2PC_<id>` no `docker-compose.yml`; cada ponto dispara uma única vez, por causa do arquivo marcador `/dados/falha-<id>-<ponto>.consumida` no volume, e a queda é `Runtime.halt(1)`, que o `restart: on-failure` do Docker recupera sozinho. O coordenador era sempre a agência 2 (líder do Bully); as transferências entravam pela agência 0 (que não é a líder) e eram encaminhadas.
+
+**Evidências:** `evidencias/sprint4/falha-participante.png` (cenário 2), `evidencias/sprint4/falha-coordenador.png` (cenário 3) e `evidencias/sprint4/bloqueio.png` (cenário 5). Os trechos de log abaixo vêm da primeira execução de cada cenário; os prints foram tirados em uma repetição, por isso os `txId` diferem. Commit: `test(2pc): cenarios de falha de participante e coordenador, e bloqueio`.
+
+### Cenário 1 — participante fora do ar na fase 1
+
+**O que fiz:** `docker compose stop agencia-1` e uma transferência de R$ 100 da conta 30 para a 31 (que está na agência 1). **Esperado:** ABORT por timeout, sem débito aplicado. **Observado:** o cliente recebeu `HTTP 422`; o coordenador registrou o timeout do voto da agência 1, decidiu ABORT e passou a reenviar o ABORT a cada 3 s até a agência 1 voltar:
+
+```
+agencia-2  [Vetor [31, 19, 52]] 2PC_VOTO_TIMEOUT {agencia=1, txId=fc1fef52-e5b6-47d8-85cd-449e4c64776e}
+agencia-2  [Vetor [31, 19, 53]] 2PC_DECISAO_ABORT {txId=fc1fef52-e5b6-47d8-85cd-449e4c64776e}
+agencia-2  [Vetor [31, 19, 54]] 2PC_DECISAO_ENVIADA {decisao=ABORT, para=1, ...}   (repetida enquanto a agência 1 estava parada)
+agencia-2  [Vetor [34, 21, 69]] 2PC_CONCLUIDA {decisao=ABORT, txId=fc1fef52-e5b6-47d8-85cd-449e4c64776e}
+```
+
+Com a agência 1 parada, a conta 30 estava com `saldo=800, reservado=0` (a reserva do débito foi liberada pelo ABORT entregue à agência 0). Depois do `start`, a agência 1 recebeu o ABORT (de uma transação que nunca conheceu, o que é aceito sem efeito) e o coordenador registrou `2PC_CONCLUIDA`. **Invariante:** soma 1400, reservas 0. ✔
+
+### Cenário 2 — participante cai depois de votar (`participante-apos-votar`)
+
+**O que fiz:** `FALHA_2PC_1=participante-apos-votar`, recriei a agência 1 e transferi R$ 100 de 30 para 31. **Esperado:** o coordenador não recebe o voto, conta NAO e decide ABORT; o participante, ao voltar, está em dúvida e descobre o ABORT. **Observado:**
+
+```
+agencia-1  [Vetor [34, 24, 77]] 2PC_VOTO_SIM {txId=18453174-c677-4fcc-ab0c-a8abf0b276e5, operacao={tipo=CREDITO, idConta=31, valor=100.0}}
+agencia-1  [FALHA INJETADA] participante-apos-votar: derrubando a agencia 1 agora
+agencia-2  [Vetor [39, 21, 79]] 2PC_VOTO_TIMEOUT {agencia=1, txId=18453174-...}
+agencia-2  [Vetor [39, 21, 80]] 2PC_DECISAO_ABORT {txId=18453174-...}
+agencia-2  [Vetor [39, 21, 81]] 2PC_DECISAO_ENVIADA {decisao=ABORT, para=0, ...}
+agencia-2  [Vetor [42, 21, 84]] 2PC_DECISAO_ENVIADA {decisao=ABORT, para=1, ...}   (reentregas enquanto a agência 1 reiniciava)
+agencia-1  [Vetor [42, 23, 85]] 2PC_ABORT_APLICADO {tipo=CREDITO, valor=100.0, txId=18453174-...}
+agencia-2  [Vetor [42, 25, 92]] 2PC_CONCLUIDA {decisao=ABORT, txId=18453174-...}
+```
+
+O cliente recebeu `HTTP 422`. O Docker reiniciou a agência 1 sozinho, ela carregou a participação `PREPARADO` do disco e recebeu o ABORT. **Desvio em relação ao roteiro:** o `2PC_RESOLVIDA_POR_CONSULTA` **não** apareceu nesta execução; o ABORT chegou pela **reentrega do coordenador** (que insiste a cada 3 s) antes de a própria agência 1 perguntar. É uma corrida entre dois caminhos que levam ao mesmo resultado; o caminho por consulta foi observado no cenário 5. **Invariante:** soma 1400, reservas 0. ✔
+
+### Cenário 3 — coordenador cai antes de decidir (`coordenador-antes-de-decidir`)
+
+**O que fiz:** `FALHA_2PC_2=coordenador-antes-de-decidir`, recriei a agência 2 (líder, confirmado por `GET /bully/lider`) e transferi R$ 100. **Esperado:** participantes em dúvida com o dinheiro reservado; na volta, a líder faz o aborto presumido e os participantes liberam as reservas. **Observado:** o cliente recebeu `HTTP 503`; cinco segundos depois, a conta 30 estava com `saldo=800, reservado=100, disponivel=700` (soma ainda 1400). Logs:
+
+```
+agencia-2  [Vetor [0, 0, 5]] 2PC_INICIO {txId=8a2f31cb-6c13-4792-b338-00549bc740cf, valor=100.0, idDestino=31, idOrigem=30}
+agencia-2  [Vetor [0, 0, 6]] 2PC_PREPARAR_ENVIADO {operacao={tipo=DEBITO, idConta=30, ...}, para=0}
+agencia-2  [Vetor [0, 0, 7]] 2PC_PREPARAR_ENVIADO {operacao={tipo=CREDITO, idConta=31, ...}, para=1}
+agencia-2  [FALHA INJETADA] coordenador-antes-de-decidir: derrubando a agencia 2 agora
+agencia-2  [Vetor [0, 0, 1]] 2PC_ABORTO_PRESUMIDO {txId=8a2f31cb-...}          (já na nova execução, ao subir)
+agencia-2  [Vetor [0, 0, 6]] 2PC_DECISAO_ENVIADA {decisao=ABORT, para=0, ...}
+agencia-2  [Vetor [0, 0, 7]] 2PC_DECISAO_ENVIADA {decisao=ABORT, para=1, ...}
+agencia-0  [Vetor [52, 31, 97]] 2PC_ABORT_APLICADO {tipo=DEBITO, valor=100.0, txId=8a2f31cb-...}
+agencia-1  [Vetor [42, 39, 97]] 2PC_ABORT_APLICADO {valor=100.0, tipo=CREDITO, txId=8a2f31cb-...}
+agencia-2  [Vetor [53, 40, 100]] 2PC_CONCLUIDA {txId=8a2f31cb-..., decisao=ABORT}
+```
+
+Depois da recuperação, saldos 800/600, `reservado=0`. **Observação:** o Docker reiniciou a agência 2 em poucos segundos, então o coordenador voltou antes de os participantes esgotarem a carência de 15 s e o bloqueio nem chegou a ser registrado; ele só aparece quando o coordenador não volta (cenário 5). **Invariante:** soma 1400, reservas 0. ✔
+
+### Cenário 4 — coordenador cai depois de decidir COMMIT (`coordenador-apos-decidir`)
+
+**O que fiz:** `FALHA_2PC_2=coordenador-apos-decidir` e uma transferência de R$ 100. **Esperado:** a decisão COMMIT já estava gravada, então, ao reiniciar, o coordenador a entrega e a transferência se completa, mesmo com o cliente tendo recebido erro. **Observado:** o cliente recebeu `HTTP 503`, e mesmo assim as contas passaram de 800/600 para **700/700**:
+
+```
+agencia-2  [Vetor [58, 50, 100]] 2PC_DECISAO_COMMIT {txId=066313a9-bbfd-4578-b26b-9393b452ff06}
+agencia-2  [FALHA INJETADA] coordenador-apos-decidir: derrubando a agencia 2 agora
+agencia-2  [Vetor [0, 0, 5]] 2PC_DECISAO_ENVIADA {decisao=COMMIT, para=0, ...}      (nova execução: reentrega)
+agencia-2  [Vetor [0, 0, 6]] 2PC_DECISAO_ENVIADA {decisao=COMMIT, para=1, ...}
+agencia-0  [Vetor [66, 55, 97]] 2PC_COMMIT_APLICADO {tipo=DEBITO, valor=100.0, txId=066313a9-...}
+agencia-2  [Vetor [67, 60, 100]] 2PC_CONCLUIDA {decisao=COMMIT, txId=066313a9-...}
+```
+
+A decisão foi lida do disco na subida (`recuperar` só mexe em transações `PREPARANDO`; a `DECIDIDA` segue para a reentrega). **Invariante:** soma 1400 (o valor só mudou de conta), reservas 0. ✔ O que o cliente viu (erro, mas a transferência aconteceu) é tratado na Pergunta 3.
+
+### Cenário 5 — o bloqueio do 2PC
+
+**O que fiz:** repeti o cenário 3 e, logo após o 503, executei `docker compose stop agencia-2` para o coordenador não voltar; esperei 35 s e observei as duas agências participantes; depois executei `docker compose start agencia-2`. **Esperado:** `2PC_BLOQUEADA_AGUARDANDO_COORDENADOR` nas participantes, `reservado > 0` e um saque do valor reservado recusado; ao voltar, o bloqueio termina. **Observado:** durante o bloqueio, a conta 30 ficou com `reservado=100,0` e `disponivel=600,0`, e o saque do saldo inteiro foi recusado (`HTTP 400`, "Saldo insuficiente."), pois R$ 100 desse saldo estavam em dúvida (veja `bloqueio.png`). Quando o coordenador voltou, os logs foram:
+
+```
+agencia-2  [FALHA INJETADA] coordenador-antes-de-decidir: derrubando a agencia 2 agora
+agencia-2  [Vetor [0, 0, 1]] 2PC_ABORTO_PRESUMIDO {txId=38e6cdb7-9495-4fff-adf7-9946a6ce0c81}
+agencia-2  [Vetor [0, 0, 6]] 2PC_DECISAO_ENVIADA {para=0, decisao=ABORT, txId=38e6cdb7-...}
+agencia-2  [Vetor [0, 0, 7]] 2PC_DECISAO_ENVIADA {para=1, decisao=ABORT, txId=38e6cdb7-...}
+agencia-2  [Vetor [53, 62, 50]] 2PC_CONCLUIDA {txId=38e6cdb7-..., decisao=ABORT}
+agencia-0  [Vetor [40, 43, 47]] 2PC_VOTO_SIM {operacao={tipo=DEBITO, idConta=30, valor=100.0}, txId=38e6cdb7-...}
+agencia-0  [Vetor [47, 54, 47]] 2PC_BLOQUEADA_AGUARDANDO_COORDENADOR {txId=38e6cdb7-..., coordenador=2}
+agencia-0  [Vetor [48, 54, 47]] 2PC_RESOLVIDA_POR_CONSULTA {decisao=ABORT, txId=38e6cdb7-...}
+agencia-0  [Vetor [49, 54, 47]] 2PC_ABORT_APLICADO {valor=100.0, tipo=DEBITO, txId=38e6cdb7-...}
+```
+
+Este é o caminho que o cenário 2 não mostrou: a agência 0 registra o bloqueio (uma vez, com a carência de 15 s já vencida), pergunta ao coordenador assim que ele responde, recebe ABORT (aborto presumido) e libera a reserva. Depois: contas 700/700, `reservado=0`, soma 1400. **Invariante:** soma 1400, reservas 0. ✔ O dinheiro nunca foi criado nem perdido, mas ficou **indisponível** durante o bloqueio: é o defeito fundamental do 2PC.
+
+### Diferenças em relação ao roteiro (documentadas)
+
+1. **`2PC_RESOLVIDA_POR_CONSULTA` nos cenários 2 e 3:** não apareceu; o ABORT chegou antes pela reentrega do coordenador (reenvio a cada 3 s). Os dois caminhos coexistem de propósito e o primeiro que chega vence; o segundo foi observado no cenário 5.
+2. **Saque recusado:** no nosso código o `SaldoInsuficienteException` responde `HTTP 400` (herança do Sprint 1), e não 422 como no roteiro.
+3. **Reinício rápido:** com `restart: on-failure`, o Docker reinicia uma agência derrubada em segundos; por isso o bloqueio do coordenador só é visível parando-o (`docker compose stop`).
+4. **Carência de 15 s (`GRACA_DUVIDA_MS`):** acréscimo nosso; o participante só começa a perguntar ao coordenador depois desse prazo desde o voto, para não atropelar um coordenador que ainda está no fluxo normal.
+
+### Perguntas — Parte D
+
+**1. No cenário 2, o coordenador decidiu ABORT por timeout, mas o participante tinha votado SIM em disco. Por que isso não gera inconsistência? Quem "vence" e como o participante fica sabendo?**
+
+Votar SIM não é decidir: é uma promessa condicional ("aplico se você mandar COMMIT"). Quem decide é só o coordenador, e a decisão dele é a única que vale. Quando o voto não chegou, o coordenador o contou como NAO e decidiu ABORT, gravando essa decisão em disco antes de comunicá-la. ABORT é sempre seguro nessa situação, porque ninguém aplicou nada (as únicas marcas são reservas, que o ABORT desfaz), então o que a agência 1 gravou ao votar SIM (uma participação `PREPARADO`) nunca se transforma em operação aplicada, a menos que chegue um COMMIT, que nunca foi decidido. Quem "vence" é, portanto, o coordenador. O participante fica sabendo de duas formas, ambas implementadas: (a) o coordenador reenvia a decisão a cada 3 s até receber a confirmação (foi o que aconteceu no cenário 2) e (b) o participante em dúvida, depois da carência, pergunta `GET /2pc/status/{txId}` e recebe a decisão ou, se o coordenador desconhece a transação, o ABORT presumido (foi o que aconteceu no cenário 5). Como `decidir` é idempotente, não importa qual caminho chegue primeiro.
+
+**2. No cenário 5, o dinheiro fica preso enquanto o coordenador está fora. Isso é uma falha de segurança (safety) ou de disponibilidade (liveness) do protocolo? Justifique.**
+
+É uma falha de **vivacidade (liveness/disponibilidade)**, e não de segurança. Segurança é "nada de ruim acontece": nenhuma agência aplicou algo sem a decisão, e o invariante da soma dos saldos se manteve em todos os cenários (1400, sem dinheiro criado nem destruído; a reserva é um bloqueio, não uma perda). O que falhou foi o progresso: enquanto o coordenador está fora, os participantes que votaram SIM não podem decidir sozinhos (se abortassem e a decisão real fosse COMMIT, divergiriam), então ficam esperando, com R$ 100 indisponíveis na conta 30, até o coordenador voltar. O 2PC foi desenhado para preferir a segurança à vivacidade: é um protocolo **bloqueante**. Para não bloquear, seriam necessários um protocolo com consenso (Paxos Commit, Raft) ou o 3PC, que têm custo e premissas adicionais.
+
+**3. No cenário 4, o cliente recebeu um erro, mas a transferência se completou depois. Isso é aceitável para um banco? O que a API poderia oferecer para que o cliente descubra o resultado real?**
+
+Em um banco isso é inaceitável como está, porque o erro 503 convida o cliente a repetir a operação, e a repetição criaria uma **segunda** transferência (débito em dobro). A transferência em si está correta (a decisão estava gravada e foi cumprida); o que está errado é a informação que o cliente recebeu. A API deveria oferecer: (a) uma **chave de idempotência** informada pelo cliente (por exemplo, um `txId` gerado por ele ou um cabeçalho `Idempotency-Key`), de modo que repetir o mesmo pedido devolva o resultado da transação já existente em vez de criar outra (hoje o `txId` nasce dentro do coordenador e o cliente nunca o recebe em caso de erro); (b) um **comprovante consultável** por `txId` (por exemplo `GET /transferencias/{txId}`, que devolve `COMMIT`, `ABORT` ou `EM_ANDAMENTO`), que é o que a Parte F propõe; e (c) uma resposta de erro que diga a verdade: "resultado desconhecido, consulte o comprovante antes de repetir", em vez de "nada foi aplicado".
+
+**4. Se a líder cair e o Bully eleger outra agência, quem resolve as transações em andamento da líder antiga? O código deste roteiro cobre esse caso? Explique o que acontece e o que faltaria.**
+
+Ninguém resolve: o código **não cobre** esse caso. O estado da coordenação (`coordenacoes`, com a decisão) fica só no disco da líder antiga, e cada participação guarda o id do coordenador original (`coordenador=2`); portanto os participantes em dúvida continuam perguntando à agência 2, e não à nova líder, que não conhece essas transações (se ela fosse consultada, responderia ABORT por aborto presumido, o que seria **errado** para uma transação que já tinha COMMIT gravado na líder antiga). O resultado é o do cenário 5: as transações ficam bloqueadas até a líder antiga voltar e se recuperar. Em nossos testes ela volta em segundos, porque o Docker a reinicia com o mesmo volume, mas se o disco dela se perdesse as transações ficariam bloqueadas para sempre. O que faltaria: (a) **replicar o log de decisões** do coordenador (para as outras agências ou em um armazenamento compartilhado), para a nova líder poder assumir, concluir os COMMIT e abortar o resto; (b) um **protocolo de terminação cooperativa**, em que os participantes perguntam uns aos outros (se algum soube da decisão ou votou NAO, todos resolvem), embora ele ainda bloqueie quando todos estão apenas "preparados"; ou (c) um protocolo de consenso (Paxos Commit) ou o 3PC, que evitam o bloqueio com premissas mais fortes sobre a rede.
