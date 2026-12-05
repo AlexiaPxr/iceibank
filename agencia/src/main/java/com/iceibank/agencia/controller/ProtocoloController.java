@@ -6,6 +6,7 @@ import com.iceibank.agencia.service.EstadoDuravel;
 import com.iceibank.agencia.service.ParticipanteService;
 import com.iceibank.agencia.service.ParticipanteService.DecidirRequest;
 import com.iceibank.agencia.service.ParticipanteService.PrepararRequest;
+import com.iceibank.agencia.service.RelogioVetorial;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -14,6 +15,7 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -29,13 +31,16 @@ public class ProtocoloController {
     private final AgenciaProperties agenciaProperties;
     private final ParticipanteService participante;
     private final CoordenadorService coordenador;
+    private final RelogioVetorial relogio;
 
     public ProtocoloController(EstadoDuravel estado, AgenciaProperties agenciaProperties,
-                               ParticipanteService participante, CoordenadorService coordenador) {
+                               ParticipanteService participante, CoordenadorService coordenador,
+                               RelogioVetorial relogio) {
         this.estado = estado;
         this.agenciaProperties = agenciaProperties;
         this.participante = participante;
         this.coordenador = coordenador;
+        this.relogio = relogio;
     }
 
     /** Fase 1: o coordenador pergunta se este participante consegue aplicar a operacao. */
@@ -75,8 +80,10 @@ public class ProtocoloController {
     public Map<String, Object> transacoes() {
         Map<String, Object> resposta = new LinkedHashMap<>();
         resposta.put("agencia", agenciaProperties.getIdAgencia());
-        resposta.put("coordenacoes", estado.getCoordenacoes());
-        resposta.put("participacoes", estado.getParticipacoes());
+        // Listas (e nao os mapas internos indexados por txId), para quem consulta ler como o roteiro espera.
+        resposta.put("coordenacoes", new ArrayList<>(estado.getCoordenacoes().values()));
+        resposta.put("participacoes", new ArrayList<>(estado.getParticipacoes().values()));
+        resposta.put("vetor", relogio.valorAtual());
         return resposta;
     }
 }

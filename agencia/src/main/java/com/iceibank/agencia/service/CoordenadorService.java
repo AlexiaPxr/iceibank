@@ -82,6 +82,7 @@ public class CoordenadorService {
         coord.put("estado", "PREPARANDO");
         coord.put("decisao", null);
         coord.put("participantes", participantes);
+        coord.put("criadaEm", System.currentTimeMillis());
         estado.getCoordenacoes().put(txId, coord);
         estado.salvar();
         registro.registrar("2PC_INICIO", relogio.eventoLocal(),
