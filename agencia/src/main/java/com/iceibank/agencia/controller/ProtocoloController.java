@@ -1,6 +1,7 @@
 package com.iceibank.agencia.controller;
 
 import com.iceibank.agencia.config.AgenciaProperties;
+import com.iceibank.agencia.service.CoordenadorService;
 import com.iceibank.agencia.service.EstadoDuravel;
 import com.iceibank.agencia.service.ParticipanteService;
 import com.iceibank.agencia.service.ParticipanteService.DecidirRequest;
@@ -27,12 +28,14 @@ public class ProtocoloController {
     private final EstadoDuravel estado;
     private final AgenciaProperties agenciaProperties;
     private final ParticipanteService participante;
+    private final CoordenadorService coordenador;
 
     public ProtocoloController(EstadoDuravel estado, AgenciaProperties agenciaProperties,
-                               ParticipanteService participante) {
+                               ParticipanteService participante, CoordenadorService coordenador) {
         this.estado = estado;
         this.agenciaProperties = agenciaProperties;
         this.participante = participante;
+        this.coordenador = coordenador;
     }
 
     /** Fase 1: o coordenador pergunta se este participante consegue aplicar a operacao. */
@@ -60,21 +63,12 @@ public class ProtocoloController {
 
     /**
      * Consulta de um participante "em duvida" ao coordenador. Aborto presumido:
-     * se esta agencia nao tem nenhum registro de decisao COMMIT para a transacao,
-     * a resposta e ABORT. Se a transacao existe e ainda nao foi decidida, a
-     * decisao vem nula (o participante continua esperando).
+     * se esta agencia nao conhece a transacao, a resposta e ABORT; se ela existe e
+     * ainda nao foi decidida, a resposta e EM_ANDAMENTO (o participante espera).
      */
     @GetMapping("/status/{txId}")
     public Map<String, Object> status(@PathVariable String txId) {
-        Map<String, Object> resposta = new LinkedHashMap<>();
-        resposta.put("txId", txId);
-        Map<String, Object> coordenacao = estado.getCoordenacoes().get(txId);
-        if (coordenacao == null) {
-            resposta.put("decisao", "ABORT");
-        } else {
-            resposta.put("decisao", coordenacao.get("decisao"));
-        }
-        return resposta;
+        return coordenador.statusDe(txId);
     }
 
     @GetMapping("/transacoes")
