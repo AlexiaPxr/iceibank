@@ -19,3 +19,7 @@ data/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Sprint 4
+.env
+serverless/build/

@@ -239,6 +239,7 @@ public class BullyService {
             HttpRequest requisicao = HttpRequest.newBuilder(URI.create(url))
                     .timeout(Duration.ofMillis(TIMEOUT_MS))
                     .header("Content-Type", "application/json")
+                    .header("x-token-interno", agenciaProperties.getTokenInterno())
                     .POST(HttpRequest.BodyPublishers.ofString(objectMapper.writeValueAsString(corpo)))
                     .build();
             HttpResponse<Void> resposta = http.send(requisicao, HttpResponse.BodyHandlers.discarding());

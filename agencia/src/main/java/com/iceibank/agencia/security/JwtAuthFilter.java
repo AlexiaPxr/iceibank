@@ -45,8 +45,10 @@ public class JwtAuthFilter extends OncePerRequestFilter {
         // Rotas do Bully: chamadas entre agencias (e consulta da lider pelo app),
         // sem credencial - as agencias nao tem usuario para se autenticar entre si.
         boolean ehBully = caminho.startsWith("/bully/");
+        // Rotas do 2PC tambem sao entre agencias: protegidas pelo token interno, nao por JWT.
+        boolean ehProtocolo = caminho.startsWith("/2pc/");
 
-        if (ehLogin || ehCriarConta || ehBully || "OPTIONS".equalsIgnoreCase(metodo)) {
+        if (ehLogin || ehCriarConta || ehBully || ehProtocolo || "OPTIONS".equalsIgnoreCase(metodo)) {
             filterChain.doFilter(request, response);
             return;
         }

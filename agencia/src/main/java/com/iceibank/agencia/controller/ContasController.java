@@ -86,7 +86,7 @@ public class ContasController {
             if ("DEPOSITO".equals(tipo)) {
                 conta.setSaldo(conta.getSaldo() + req.valor());
             } else if ("SAQUE".equals(tipo)) {
-                if (conta.getSaldo() < req.valor()) {
+                if (conta.getDisponivel() < req.valor()) {
                     return erro(HttpStatus.BAD_REQUEST, "Saldo insuficiente.");
                 }
                 conta.setSaldo(conta.getSaldo() - req.valor());
@@ -94,6 +94,7 @@ public class ContasController {
                 return erro(HttpStatus.BAD_REQUEST, "Tipo de operação pendente não suportado.");
             }
 
+            contaService.persistir();
             int[] vetor = relogio.eventoLocal();
             registroEventos.registrar("SINCRONIZACAO_OFFLINE", vetor,
                     Map.of("id", id, "tipo", tipo, "valor", req.valor()));
@@ -106,6 +107,8 @@ public class ContasController {
         m.put("id", conta.getId());
         m.put("nomeAluno", conta.getNomeAluno());
         m.put("saldo", conta.getSaldo());
+        m.put("reservado", conta.getReservado());
+        m.put("disponivel", conta.getDisponivel());
         m.put("vetorAtual", vetor);
         return m;
     }

@@ -1,5 +1,6 @@
 package com.iceibank.agencia.config;
 
+import com.iceibank.agencia.security.AutenticacaoInternaFilter;
 import com.iceibank.agencia.security.JwtAuthFilter;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -18,9 +19,11 @@ import java.util.List;
 public class SecurityConfig {
 
     private final JwtAuthFilter jwtAuthFilter;
+    private final AgenciaProperties agenciaProperties;
 
-    public SecurityConfig(JwtAuthFilter jwtAuthFilter) {
+    public SecurityConfig(JwtAuthFilter jwtAuthFilter, AgenciaProperties agenciaProperties) {
         this.jwtAuthFilter = jwtAuthFilter;
+        this.agenciaProperties = agenciaProperties;
     }
 
     @Bean
@@ -34,8 +37,11 @@ public class SecurityConfig {
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers("/auth/login").permitAll()
                         .requestMatchers("/bully/**").permitAll()
+                        // Rotas do 2PC: sem JWT; a protecao e o token interno (AutenticacaoInternaFilter).
+                        .requestMatchers("/2pc/**").permitAll()
                         .requestMatchers(org.springframework.http.HttpMethod.POST, "/contas").permitAll()
                         .anyRequest().authenticated())
+                .addFilterBefore(new AutenticacaoInternaFilter(agenciaProperties), UsernamePasswordAuthenticationFilter.class)
                 .addFilterBefore(jwtAuthFilter, UsernamePasswordAuthenticationFilter.class);
 
         return http.build();

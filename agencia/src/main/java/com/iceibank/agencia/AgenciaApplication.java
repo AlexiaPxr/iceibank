@@ -14,7 +14,7 @@ public class AgenciaApplication {
         // já na inicializacao.
         int idAgencia = Integer.parseInt(System.getenv().getOrDefault("AGENCIA_ID", "0"));
         int offset = Integer.parseInt(System.getenv().getOrDefault("OFFSET", "0"));
-        int porta = 4000 + offset + idAgencia;
+        int porta = com.iceibank.agencia.config.AgenciaProperties.portaBase() + idAgencia;
 
         System.setProperty("server.port", String.valueOf(porta));
         System.setProperty("AGENCIA_ID", String.valueOf(idAgencia));

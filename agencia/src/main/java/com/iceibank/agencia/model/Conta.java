@@ -13,6 +13,10 @@ public class Conta {
 
     private double saldo;
 
+    // Valor reservado por transacoes distribuidas (2PC) ainda nao concluidas:
+    // continua no saldo, mas nao pode ser gasto por outra operacao.
+    private double reservado;
+
     public Conta() {
     }
 
@@ -53,5 +57,18 @@ public class Conta {
 
     public void setSaldo(double saldo) {
         this.saldo = saldo;
+    }
+
+    public double getReservado() {
+        return reservado;
+    }
+
+    public void setReservado(double reservado) {
+        this.reservado = reservado;
+    }
+
+    /** Saldo que realmente pode ser gasto agora (saldo menos o reservado). */
+    public double getDisponivel() {
+        return saldo - reservado;
     }
 }

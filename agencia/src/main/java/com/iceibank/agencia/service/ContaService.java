@@ -9,20 +9,28 @@ import com.iceibank.agencia.model.Conta;
 import org.springframework.stereotype.Service;
 
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 
 @Service
 public class ContaService {
 
-    private final Map<Integer, Conta> contas = new ConcurrentHashMap<>();
+    private final Map<Integer, Conta> contas;
+    private final EstadoDuravel estado;
     private final AgenciaProperties agenciaProperties;
     private final RelogioVetorial relogio;
     private final RegistroEventos registro;
 
-    public ContaService(AgenciaProperties agenciaProperties, RelogioVetorial relogio, RegistroEventos registro) {
+    public ContaService(AgenciaProperties agenciaProperties, RelogioVetorial relogio, RegistroEventos registro,
+                        EstadoDuravel estado) {
         this.agenciaProperties = agenciaProperties;
+        this.estado = estado;
+        this.contas = estado.getContas();
         this.relogio = relogio;
         this.registro = registro;
+    }
+
+    /** Grava o estado em disco (chamar depois de qualquer mudanca de saldo). */
+    public void persistir() {
+        estado.salvar();
     }
 
     public boolean pertenceAEstaAgencia(int idConta) {
@@ -51,6 +59,7 @@ public class ContaService {
 
         Conta conta = new Conta(id, nomeAluno, senha, saldoInicial);
         contas.put(id, conta);
+        estado.salvar();
 
         int[] vetor = relogio.eventoLocal();
         registro.registrar("CRIAR_CONTA", vetor, Map.of(
@@ -63,6 +72,7 @@ public class ContaService {
     public synchronized Conta depositar(int id, double valor) {
         Conta conta = consultar(id);
         conta.setSaldo(conta.getSaldo() + valor);
+        estado.salvar();
 
         int[] vetor = relogio.eventoLocal();
         registro.registrar("DEPOSITO", vetor, Map.of("id", id, "valor", valor, "novoSaldo", conta.getSaldo()));
@@ -72,10 +82,12 @@ public class ContaService {
 
     public synchronized Conta sacar(int id, double valor) {
         Conta conta = consultar(id);
-        if (conta.getSaldo() < valor) {
+        // Respeita o que esta reservado por transacoes distribuidas em andamento.
+        if (conta.getDisponivel() < valor) {
             throw new SaldoInsuficienteException("Saldo insuficiente.");
         }
         conta.setSaldo(conta.getSaldo() - valor);
+        estado.salvar();
 
         int[] vetor = relogio.eventoLocal();
         registro.registrar("SAQUE", vetor, Map.of("id", id, "valor", valor, "novoSaldo", conta.getSaldo()));

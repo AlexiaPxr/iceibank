@@ -34,7 +34,7 @@ public class RegistroEventos {
     @PostConstruct
     public void inicializar() throws IOException {
         this.nomeAgencia = "agencia-" + agenciaProperties.getIdAgencia();
-        Path pastaDados = Path.of("data");
+        Path pastaDados = agenciaProperties.getDataDir();
         Files.createDirectories(pastaDados);
         this.caminhoArquivo = pastaDados.resolve("eventos-" + nomeAgencia + ".jsonl");
     }

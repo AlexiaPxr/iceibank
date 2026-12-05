@@ -33,7 +33,7 @@ public class TransferenciaService {
 
     public synchronized String transferir(int idOrigem, int idDestino, double valor) {
         Conta contaOrigem = contaService.consultar(idOrigem);
-        if (contaOrigem.getSaldo() < valor) {
+        if (contaOrigem.getDisponivel() < valor) {
             throw new SaldoInsuficienteException("Saldo insuficiente.");
         }
 
@@ -42,6 +42,7 @@ public class TransferenciaService {
         // O debito e sempre local, pois esta agencia e a dona da conta de origem.
         int[] vetorDebito = relogio.eventoLocal();
         contaOrigem.setSaldo(contaOrigem.getSaldo() - valor);
+        contaService.persistir();
         registro.registrar("TRANSFERENCIA_DEBITO", vetorDebito, Map.of(
                 "idOrigem", idOrigem, "idDestino", idDestino, "valor", valor
         ));
@@ -57,12 +58,14 @@ public class TransferenciaService {
             Conta contaDestino = contaService.consultar(idDestino);
             int[] vetorCredito = relogio.eventoLocal();
             contaDestino.setSaldo(contaDestino.getSaldo() + valor);
+            contaService.persistir();
             registro.registrar("TRANSFERENCIA_CREDITO", vetorCredito, Map.of(
                     "idOrigem", idOrigem, "idDestino", idDestino, "valor", valor
             ));
             return "Transferência concluída (mesma agência).";
         } catch (ContaNaoEncontradaException e) {
             contaOrigem.setSaldo(contaOrigem.getSaldo() + valor); // reverte o debito
+            contaService.persistir();
             throw e;
         }
     }
@@ -114,6 +117,7 @@ public class TransferenciaService {
         }
 
         conta.setSaldo(conta.getSaldo() + valor);
+        contaService.persistir();
         registro.registrar("TRANSFERENCIA_CREDITO_REMOTO", vetor, Map.of(
                 "idConta", idConta, "valor", valor, "origemAgencia", origemAgencia
         ));
