@@ -45,6 +45,7 @@ public class CoordenadorService {
     private final EstadoDuravel estado;
     private final FalhasService falhas;
     private final ClienteInterno cliente;
+    private final EventosNuvem nuvem;
 
     private final ExecutorService pool = Executors.newCachedThreadPool(tarefa -> {
         Thread thread = new Thread(tarefa, "2pc-coordenador");
@@ -60,13 +61,14 @@ public class CoordenadorService {
 
     public CoordenadorService(AgenciaProperties agenciaProperties, RelogioVetorial relogio,
                               RegistroEventos registro, EstadoDuravel estado, FalhasService falhas,
-                              ClienteInterno cliente) {
+                              ClienteInterno cliente, EventosNuvem nuvem) {
         this.agenciaProperties = agenciaProperties;
         this.relogio = relogio;
         this.registro = registro;
         this.estado = estado;
         this.falhas = falhas;
         this.cliente = cliente;
+        this.nuvem = nuvem;
     }
 
     // ------------------------------------------------------------ COORDENAR
@@ -104,8 +106,10 @@ public class CoordenadorService {
         coord.put("estado", "DECIDIDA");
         estado.salvar();
         registro.registrar("2PC_DECISAO_" + decisao, relogio.eventoLocal(), Map.of("txId", txId));
+        // Parte F: notificacao "melhor esforco" da decisao na nuvem, FORA do caminho critico
+        // (assincrona, com timeout curto; se a nuvem estiver fora do ar, nada muda para o 2PC).
+        nuvem.publicarDecisao(coord);
         falhas.falhar("coordenador-apos-decidir");
-        // (Parte F: aqui entra a notificacao opcional da decisao na nuvem, fora do caminho critico.)
 
         // FASE 2: comunica a decisao a todos
         List<CompletableFuture<Void>> entregas = new ArrayList<>();
