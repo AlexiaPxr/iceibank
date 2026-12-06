@@ -11,7 +11,10 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.stream.Collectors;
 
 /**
  * Qualquer agencia recebe o pedido do cliente, mas quem COORDENA o 2PC e sempre
@@ -82,8 +85,19 @@ public class TransferenciasController {
     }
 
     private ResponseEntity<Map<String, Object>> resposta(Map<String, Object> resumo) {
-        int status = "COMMIT".equals(resumo.get("resultado")) ? 200 : 422;
-        return ResponseEntity.status(status).body(resumo);
+        boolean commit = "COMMIT".equals(resumo.get("resultado"));
+        Map<String, Object> corpo = new LinkedHashMap<>(resumo);
+        if (!commit) {
+            // O app Flutter e o frontend web mostram o campo "erro" das respostas nao-2xx;
+            // sem ele, uma transferencia abortada apareceria como "Erro inesperado (HTTP 422)".
+            String detalhe = "";
+            if (resumo.get("motivos") instanceof List<?> motivos && !motivos.isEmpty()) {
+                detalhe = " Motivo: " + motivos.stream().filter(Objects::nonNull)
+                        .map(String::valueOf).collect(Collectors.joining("; "));
+            }
+            corpo.put("erro", resumo.get("mensagem") + detalhe);
+        }
+        return ResponseEntity.status(commit ? 200 : 422).body(corpo);
     }
 
     private ResponseEntity<Map<String, Object>> erro(int status, String mensagem) {

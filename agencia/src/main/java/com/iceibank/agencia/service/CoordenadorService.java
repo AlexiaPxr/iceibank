@@ -6,11 +6,14 @@ import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Service;
 
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -38,6 +41,7 @@ public class CoordenadorService {
 
     private static final long TIMEOUT_MS = 2000;
     private static final long INTERVALO_REENTREGA_MS = 3000;
+    private static final long INTERVALO_OUTBOX_MS = 5000;
 
     private final AgenciaProperties agenciaProperties;
     private final RelogioVetorial relogio;
@@ -58,6 +62,8 @@ public class CoordenadorService {
         return thread;
     });
     private final AtomicBoolean reentregando = new AtomicBoolean(false);
+    // txIds com uma publicacao na nuvem em andamento (evita duas tentativas ao mesmo tempo)
+    private final Set<String> emPublicacao = ConcurrentHashMap.newKeySet();
 
     public CoordenadorService(AgenciaProperties agenciaProperties, RelogioVetorial relogio,
                               RegistroEventos registro, EstadoDuravel estado, FalhasService falhas,
@@ -104,12 +110,14 @@ public class CoordenadorService {
         String decisao = todosSim ? "COMMIT" : "ABORT";
         coord.put("decisao", decisao);
         coord.put("estado", "DECIDIDA");
+        marcarParaPublicar(coord); // outbox: o evento fica pendente no MESMO salvar() da decisao
         estado.salvar();
         registro.registrar("2PC_DECISAO_" + decisao, relogio.eventoLocal(), Map.of("txId", txId));
-        // Parte F: notificacao "melhor esforco" da decisao na nuvem, FORA do caminho critico
-        // (assincrona, com timeout curto; se a nuvem estiver fora do ar, nada muda para o 2PC).
-        nuvem.publicarDecisao(coord);
         falhas.falhar("coordenador-apos-decidir");
+        // Parte F: notificacao "melhor esforco" da decisao na nuvem, FORA do caminho critico
+        // (assincrona, com timeout curto). Se falhar, ou se a agencia cair antes, o outbox
+        // (publicarPendentesNaNuvem) tenta de novo ate o SNS confirmar.
+        publicarNaNuvem(coord, "decisao", true);
 
         // FASE 2: comunica a decisao a todos
         List<CompletableFuture<Void>> entregas = new ArrayList<>();
@@ -255,6 +263,8 @@ public class CoordenadorService {
     public void iniciarReentrega() {
         agendador.scheduleWithFixedDelay(this::reentregarPendentesSeguro, INTERVALO_REENTREGA_MS,
                 INTERVALO_REENTREGA_MS, TimeUnit.MILLISECONDS);
+        agendador.scheduleWithFixedDelay(this::publicarPendentesNaNuvemSeguro, INTERVALO_OUTBOX_MS,
+                INTERVALO_OUTBOX_MS, TimeUnit.MILLISECONDS);
     }
 
     // Uma excecao nao tratada cancelaria TODAS as execucoes futuras do agendador.
@@ -303,12 +313,66 @@ public class CoordenadorService {
             if ("PREPARANDO".equals(coord.get("estado"))) {
                 coord.put("decisao", "ABORT");
                 coord.put("estado", "DECIDIDA");
+                marcarParaPublicar(coord);
                 mudou = true;
                 registro.registrar("2PC_ABORTO_PRESUMIDO", relogio.eventoLocal(), Map.of("txId", coord.get("txId")));
             }
         }
         if (mudou) {
             estado.salvar();
+        }
+    }
+
+    // ----------------------------------------------------------------- OUTBOX
+
+    /**
+     * Padrao outbox: a decisao e o fato "evento ainda nao publicado" sao gravados juntos pelo
+     * mesmo estado.salvar() (atomico). So existe se a nuvem estiver configurada.
+     */
+    private void marcarParaPublicar(Map<String, Object> coord) {
+        coord.put("decididaEm", Instant.now().toString());
+        if (nuvem.ativo()) {
+            coord.put("nuvemPublicada", false);
+        }
+    }
+
+    /** Tenta publicar uma decisao; so marca como publicada (e salva) depois da confirmacao do SNS. */
+    private void publicarNaNuvem(Map<String, Object> coord, String origem, boolean registrarFalha) {
+        if (!nuvem.ativo()) {
+            return;
+        }
+        String txId = (String) coord.get("txId");
+        if (!emPublicacao.add(txId)) {
+            return;
+        }
+        nuvem.publicarDecisao(coord, registrarFalha, origem).whenComplete((confirmado, erro) -> {
+            emPublicacao.remove(txId);
+            if (Boolean.TRUE.equals(confirmado)) {
+                synchronized (coord) {
+                    coord.put("nuvemPublicada", true);
+                    estado.salvar();
+                }
+            }
+        });
+    }
+
+    private void publicarPendentesNaNuvemSeguro() {
+        try {
+            publicarPendentesNaNuvem();
+        } catch (RuntimeException e) {
+            System.err.println("[nuvem] erro no outbox: " + e);
+        }
+    }
+
+    /** Republica as decisoes que ainda nao foram confirmadas pelo SNS (inclusive depois de um reinicio). */
+    void publicarPendentesNaNuvem() {
+        if (!nuvem.ativo()) {
+            return;
+        }
+        for (Map<String, Object> coord : new ArrayList<>(estado.getCoordenacoes().values())) {
+            if (coord.get("decisao") != null && Boolean.FALSE.equals(coord.get("nuvemPublicada"))) {
+                publicarNaNuvem(coord, "outbox", false);
+            }
         }
     }
 

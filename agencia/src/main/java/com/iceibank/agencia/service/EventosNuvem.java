@@ -18,6 +18,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 
 /**
  * Publica, em um topico SNS (na nuvem local, o LocalStack), o resultado de cada
@@ -62,17 +63,34 @@ public class EventosNuvem {
         return !topico.isEmpty() && !endpoint.isEmpty();
     }
 
-    /** Chamado pela coordenadora logo depois de gravar a decisao. Nunca lanca excecao e nunca bloqueia. */
+    /** Publicacao simples (sem registrar origem): ver {@link #publicarDecisao(Map, boolean, String)}. */
+    public CompletableFuture<Boolean> publicarDecisao(Map<String, Object> coord) {
+        return publicarDecisao(coord, true, "decisao");
+    }
+
+    /**
+     * Publica a decisao no SNS. Nunca lanca excecao e nunca bloqueia: o resultado (true = o SNS
+     * confirmou com HTTP 200) vem no CompletableFuture, que nunca termina com erro. A coordenadora
+     * usa esse resultado para marcar o evento como publicado (padrao outbox).
+     *
+     * @param registrarFalha se false, a falha nao gera evento no log (evita ruido nas tentativas
+     *                       repetidas do outbox enquanto a nuvem estiver fora do ar)
+     * @param origem         "decisao" (tentativa imediata) ou "outbox" (nova tentativa), so para o log
+     */
     @SuppressWarnings("unchecked")
-    public void publicarDecisao(Map<String, Object> coord) {
+    public CompletableFuture<Boolean> publicarDecisao(Map<String, Object> coord, boolean registrarFalha,
+                                                      String origem) {
         if (!ativo()) {
-            return;
+            return CompletableFuture.completedFuture(false);
         }
         String txId = String.valueOf(coord.get("txId"));
         try {
             List<Map<String, Object>> participantes = (List<Map<String, Object>>) coord.get("participantes");
             Map<String, Object> debito = operacao(participantes, "DEBITO");
             Map<String, Object> credito = operacao(participantes, "CREDITO");
+
+            // decididaEm vem da propria decisao (gravada em disco): reenvios levam o MESMO evento.
+            Object decididaEm = coord.get("decididaEm");
 
             Map<String, Object> evento = new LinkedHashMap<>();
             evento.put("txId", txId);
@@ -81,7 +99,7 @@ public class EventosNuvem {
             evento.put("idDestino", credito.get("idConta"));
             evento.put("valor", debito.get("valor"));
             evento.put("coordenador", agenciaProperties.getIdAgencia());
-            evento.put("decididaEm", Instant.now().toString());
+            evento.put("decididaEm", decididaEm != null ? decididaEm : Instant.now().toString());
 
             String corpo = "Action=Publish&Version=2010-03-31"
                     + "&TopicArn=" + codificar(topico)
@@ -97,21 +115,32 @@ public class EventosNuvem {
                     .POST(HttpRequest.BodyPublishers.ofString(corpo))
                     .build();
 
-            http.sendAsync(requisicao, HttpResponse.BodyHandlers.ofString())
-                    .whenComplete((resposta, erro) -> {
-                        if (erro == null && resposta.statusCode() == 200) {
-                            registro.registrar("NUVEM_EVENTO_PUBLICADO", relogio.eventoLocal(), Map.of("txId", txId));
-                        } else {
-                            String motivo = erro != null
-                                    ? (erro.getCause() != null ? erro.getCause() : erro).getClass().getSimpleName()
-                                    : "HTTP " + resposta.statusCode();
-                            registro.registrar("NUVEM_PUBLICACAO_FALHOU", relogio.eventoLocal(),
-                                    Map.of("txId", txId, "erro", motivo));
+            return http.sendAsync(requisicao, HttpResponse.BodyHandlers.ofString())
+                    .handle((resposta, erro) -> {
+                        try {
+                            if (erro == null && resposta.statusCode() == 200) {
+                                registro.registrar("NUVEM_EVENTO_PUBLICADO", relogio.eventoLocal(),
+                                        Map.of("txId", txId, "origem", origem));
+                                return true;
+                            }
+                            if (registrarFalha) {
+                                String motivo = erro != null
+                                        ? (erro.getCause() != null ? erro.getCause() : erro).getClass().getSimpleName()
+                                        : "HTTP " + resposta.statusCode();
+                                registro.registrar("NUVEM_PUBLICACAO_FALHOU", relogio.eventoLocal(),
+                                        Map.of("txId", txId, "erro", motivo));
+                            }
+                        } catch (RuntimeException ignorada) {
+                            // registrar o log nunca pode afetar a coordenacao
                         }
+                        return false;
                     });
         } catch (Exception erro) {
-            registro.registrar("NUVEM_PUBLICACAO_FALHOU", relogio.eventoLocal(),
-                    Map.of("txId", txId, "erro", erro.getClass().getSimpleName()));
+            if (registrarFalha) {
+                registro.registrar("NUVEM_PUBLICACAO_FALHOU", relogio.eventoLocal(),
+                        Map.of("txId", txId, "erro", erro.getClass().getSimpleName()));
+            }
+            return CompletableFuture.completedFuture(false);
         }
     }
 
