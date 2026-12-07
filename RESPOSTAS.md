@@ -1,3 +1,5 @@
+**Nota sobre uso de IA:** Utilizei inteligência artificial como assistente de estudo e revisão para aprofundar conceitos técnicos, organizar explicações e apoiar a depuração/correção de falhas ao longo do desenvolvimento deste projeto.
+
 # RESPOSTAS — ICEIBank — Sprint 1
 
 ## Parte B — Relógio de Lamport e registro de eventos
